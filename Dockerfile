@@ -10,4 +10,5 @@ COPY src/ ./src/
 RUN npm run build
 
 EXPOSE 8080
-CMD ["npm", "start"]
+# node itself, not npm: a child who wakes the server waits 3 seconds less
+CMD ["node", "dist/index.js"]
