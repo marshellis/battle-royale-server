@@ -3,11 +3,19 @@ import { PartyState, PartyMemberState } from "../schemas/PartyState";
 import { generateRoomCode } from "../game/roomCode";
 import { MODE_CONFIG } from "../game/constants";
 import { formTeams } from "../game/teamFormation";
-import { identify, Identity } from "../auth/pass";
+import { identify, Identity, ROOM } from "../auth/pass";
+import { Watch } from "../../kit/pass";
+import { limitClient, watchClient } from "../../kit/colyseus";
 
 export class PartyRoom extends Room<PartyState> {
-  // When each member's Marshellis pass (the parent's play-time limit) runs out, by sessionId.
-  private expiry = new Map<string, number>();
+  maxClients = 99; // every mode has room for this many
+  // Each member's Marshellis pass and the clock on it (the parent's play-time limit), by sessionId.
+  private passes = new Map<string, { identity: Identity; watch: Watch }>();
+
+  // A message this room cannot use costs that message, not the server (without this, Colyseus lets the exception through).
+  onUncaughtException(error: Error, methodName: string) {
+    console.error(`${methodName}: ${error.message}`);
+  }
 
   onCreate() {
     this.setState(new PartyState());
@@ -16,8 +24,12 @@ export class PartyRoom extends Room<PartyState> {
 
     this.onMessage("select-mode", (client: Client, data: { mode: string }) => {
       if (client.sessionId !== this.state.leaderId) return;
-      if (!MODE_CONFIG[data.mode]) return;
+      if (!Object.hasOwn(MODE_CONFIG, data.mode)) return;
       this.state.selectedMode = data.mode;
+    });
+
+    this.onMessage("renew", (client: Client, data: { pass?: unknown }) => {
+      this.passes.get(client.sessionId)?.watch.renew(data?.pass);
     });
 
     this.onMessage("kick", (client: Client, data: { sessionId: string }) => {
@@ -39,7 +51,7 @@ export class PartyRoom extends Room<PartyState> {
       for (const teamMemberClient of this.clients) {
         const reservation = await matchMaker.reserveSeatFor(roomListing, {
           displayName: this.state.members.get(teamMemberClient.sessionId)?.displayName ?? "Anonymous",
-          expiresAt: this.expiry.get(teamMemberClient.sessionId),
+          who: this.passes.get(teamMemberClient.sessionId)?.identity.who,
         });
         teamMemberClient.send("match-ready", reservation);
       }
@@ -49,21 +61,20 @@ export class PartyRoom extends Room<PartyState> {
     });
   }
 
-  // With GAME_PASS_SECRET set, the signed pass decides the name (see auth/pass.ts); otherwise unchanged.
-  onAuth(_client: Client, options: { displayName?: string; pass?: string } = {}): Identity {
+  // The signed pass decides the name (see auth/pass.ts).
+  onAuth(_client: Client, options: { pass?: string } = {}): Identity {
     const id = identify(options);
     if (!id) throw new Error("sign-in-required");
     return id;
   }
 
-  onJoin(client: Client, options: { displayName?: string } = {}, auth?: Identity) {
+  onJoin(client: Client, _options: unknown, auth?: Identity) {
+    limitClient(client);
     const member = new PartyMemberState();
     member.sessionId = client.sessionId;
-    member.displayName = auth?.displayName ?? options.displayName ?? "Anonymous";
-    if (auth?.expiresAt) {
-      this.expiry.set(client.sessionId, auth.expiresAt);
-      this.clock.setTimeout(() => client.leave(4003), Math.max(0, auth.expiresAt * 1000 - Date.now()));
-    }
+    member.displayName = auth!.displayName;
+    const watch = watchClient(client, auth!.who, { room: ROOM, secret: process.env.GAME_PASS_SECRET });
+    this.passes.set(client.sessionId, { identity: auth!, watch });
     this.state.members.set(client.sessionId, member);
 
     if (this.state.leaderId === "") {
@@ -72,6 +83,8 @@ export class PartyRoom extends Room<PartyState> {
   }
 
   onLeave(client: Client) {
+    this.passes.get(client.sessionId)?.watch.stop();
+    this.passes.delete(client.sessionId);
     this.state.members.delete(client.sessionId);
     if (this.state.leaderId === client.sessionId) {
       const next = this.clients.find((c) => c.sessionId !== client.sessionId);

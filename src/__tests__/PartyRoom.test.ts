@@ -29,11 +29,11 @@ describe("PartyRoom", () => {
     expect(room.state.code).toMatch(/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/);
   });
 
-  it("makes the first joiner the leader and tracks members by display name", async () => {
+  it("makes the first joiner the leader; a typed name is never shown", async () => {
     const room = await setup();
     const client1 = await colyseus.connectTo(room, { displayName: "Alice" });
     expect(room.state.leaderId).toBe(client1.sessionId);
-    expect(room.state.members.get(client1.sessionId)?.displayName).toBe("Alice");
+    expect(room.state.members.get(client1.sessionId)?.displayName).toMatch(/^Guest-\d{4}$/);
 
     const client2 = await colyseus.connectTo(room, { displayName: "Bob" });
     expect(room.state.members.size).toBe(2);

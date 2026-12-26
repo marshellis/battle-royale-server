@@ -10,6 +10,9 @@ import {
   MAP_SIZE, MAX_HP, STORM_DAMAGE, STORM_INTERVAL, STORM_SHRINKS,
   PARTY_BOT_ACCURACY, PARTY_BOT_SPEED, PARTY_BOT_AGGRO_RADIUS, STATE_BROADCAST_HZ,
 } from "../game/constants";
+import { ROOM } from "../auth/pass";
+import { Watch, Who } from "../../kit/pass";
+import { limitClient, watchClient } from "../../kit/colyseus";
 
 const TICK_MS = 1000 / 20; // 20Hz simulation — plenty for bot AI + storm, well above the 15Hz client broadcast rate
 
@@ -21,6 +24,7 @@ interface MatchOptions {
 export class MatchRoom extends Room<MatchState> {
   private botManager!: BotManager;
   private envObjects!: EnvBox[];
+  private watches = new Map<string, Watch>(); // the parent's play-time limit, by sessionId
   private reviveChannels = new Map<string, ReviveChannel>(); // keyed by reviverId (human-initiated)
 
   // FIFO queue of team ids awaiting a real-player connection, one entry per
@@ -37,6 +41,11 @@ export class MatchRoom extends Room<MatchState> {
   // for a team, checkTeamEliminations must not treat that team as eliminated
   // just because its (still-empty) real slots have no PlayerState yet.
   private pendingByTeam = new Map<number, number>();
+
+  // A message this room cannot use costs that message, not the server (without this, Colyseus lets the exception through).
+  onUncaughtException(error: Error, methodName: string) {
+    console.error(`${methodName}: ${error.message}`);
+  }
 
   onCreate(options: MatchOptions) {
     this.setState(new MatchState());
@@ -70,6 +79,7 @@ export class MatchRoom extends Room<MatchState> {
     this.onMessage("state", (client: Client, data: { x: number; y: number; z: number; yaw: number; pitch: number }) => {
       const p = this.state.players.get(client.sessionId);
       if (!p || !p.alive) return;
+      if (![data.x, data.y, data.z, data.yaw, data.pitch].every(Number.isFinite)) return; // the state cannot hold anything else
       p.x = data.x; p.y = data.y; p.z = data.z; p.yaw = data.yaw; p.pitch = data.pitch;
     });
 
@@ -77,6 +87,7 @@ export class MatchRoom extends Room<MatchState> {
       const attacker = this.state.players.get(client.sessionId);
       const target = this.state.players.get(data.targetId);
       if (!attacker || !attacker.alive || !target) return;
+      if (!Number.isFinite(data.damage) || data.damage <= 0) return;
       const outcome = applyHit(attacker, target, data.damage);
       if (outcome === "finished" || outcome === "damaged" || outcome === "knocked") {
         this.cancelChannelsInvolving(data.targetId);
@@ -90,6 +101,10 @@ export class MatchRoom extends Room<MatchState> {
       if (!reviver || !reviver.alive || reviver.knocked || !target) return;
       if (!canStartRevive(reviver, target)) return;
       this.reviveChannels.set(client.sessionId, startRevive(data.targetId, client.sessionId));
+    });
+
+    this.onMessage("renew", (client: Client, data: { pass?: unknown }) => {
+      this.watches.get(client.sessionId)?.renew(data?.pass);
     });
 
     this.onMessage("revive-cancel", (client: Client) => {
@@ -114,9 +129,10 @@ export class MatchRoom extends Room<MatchState> {
     return bot;
   }
 
-  onJoin(client: Client, options: { displayName?: string; expiresAt?: number } = {}) {
-    // The parent's play-time limit (carried from the party lobby) removes the player when it runs out.
-    if (options.expiresAt) this.clock.setTimeout(() => client.leave(4003), Math.max(0, options.expiresAt * 1000 - Date.now()));
+  // The options come from the party lobby, never from a browser: see doors.ts.
+  onJoin(client: Client, options: { displayName?: string; who?: Who } = {}) {
+    limitClient(client);
+    this.watches.set(client.sessionId, watchClient(client, options.who ?? null, { room: ROOM, secret: process.env.GAME_PASS_SECRET }));
     let p = this.state.players.get(client.sessionId);
     if (!p) {
       p = new PlayerState();
@@ -139,6 +155,8 @@ export class MatchRoom extends Room<MatchState> {
   onLeave(client: Client) {
     // No reconnection support (v1 scope) — the player's slot is simply removed;
     // their team continues shorthanded.
+    this.watches.get(client.sessionId)?.stop();
+    this.watches.delete(client.sessionId);
     this.state.players.delete(client.sessionId);
     this.reviveChannels.delete(client.sessionId);
     this.checkTeamEliminations();

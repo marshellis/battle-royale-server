@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { createHmac } from "node:crypto";
-import { verifyPass, identify } from "../auth/pass";
+import { verifyPass } from "../../kit/pass";
+import { identify } from "../auth/pass";
 
 const sign = (c: object, secret: string) => { const b = Buffer.from(JSON.stringify(c)).toString("base64url"); return `${b}.${createHmac("sha256", secret).update(b).digest("base64url")}`; };
 const claims = (exp: number) => ({ u: "kida", a: "🦊", c: "#fff", room: "battle-royale", exp, lb: true });
@@ -15,15 +16,18 @@ describe("game pass", () => {
     expect(verifyPass(t, "s", now + 61)).toBeNull();
     expect(verifyPass(undefined, "s", now)).toBeNull();
   });
-  it("without a configured secret, behaves as before (browser-supplied name)", () => {
-    expect(identify({ displayName: "Bob" }, {} as never)).toEqual({ displayName: "Bob", verified: false });
+  it("the pass sets the name", () => {
+    const id = identify({ pass: sign(claims(now + 60), "s") }, { GAME_PASS_SECRET: "s" } as never, now);
+    expect(id).toMatchObject({ displayName: "kida", who: { verified: true, expiresAt: now + 60 } });
   });
-  it("with a secret, the pass sets the name and ignores what the browser claims", () => {
-    const t = sign(claims(now + 60), "s");
-    expect(identify({ displayName: "Admin", pass: t }, { GAME_PASS_SECRET: "s" } as never, now)).toMatchObject({ displayName: "kida", verified: true, expiresAt: now + 60 });
+  it("a pass for another game is no pass", () => {
+    const other = sign({ ...claims(now + 60), room: "nexus" }, "s");
+    expect(identify({ pass: other }, { GAME_PASS_SECRET: "s" } as never, now)!.displayName).toMatch(/^Guest-\d{4}$/);
   });
-  it("with a secret and no pass: a Guest name, or refused when required", () => {
-    expect(identify({ displayName: "Admin" }, { GAME_PASS_SECRET: "s" } as never)!.displayName).toMatch(/^Guest-\d{4}$/);
+  it("no pass: a Guest name, never the typed one, or refused when required", () => {
+    const typed = { displayName: "Admin" } as never;
+    expect(identify(typed, { GAME_PASS_SECRET: "s" } as never)!.displayName).toMatch(/^Guest-\d{4}$/);
+    expect(identify(typed, {} as never)!.displayName).toMatch(/^Guest-\d{4}$/);
     expect(identify({}, { GAME_PASS_SECRET: "s", GAME_PASS_REQUIRED: "1" } as never)).toBeNull();
   });
 });
